@@ -1,0 +1,28 @@
+model_name_or_path: Qwen/Qwen3-4B-Instruct-2507
+dataset:
+  - HuggingFaceH4/ultrachat_200k@train_sft[:2000]
+conversation_field: messages
+assistant_message_template: "<|im_start|>assistant\n"
+test_size: 0.05
+
+use_peft: true
+lora_r: 64
+lora_alpha: 128
+lora_target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
+
+per_device_train_batch_size: 4
+gradient_accumulation_steps: 4
+learning_rate: 1.0e-04
+lr_scheduler_type: cosine
+warmup_steps: 10
+max_steps: 50
+max_length: 4096
+packing: true
+
+output_dir: /outputs/starter-sft
+eval_strategy: "no"
+save_strategy: steps
+save_steps: 50
+save_only_model: true
+logging_steps: 1
+report_to: none
