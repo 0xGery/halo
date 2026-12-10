@@ -1,0 +1,108 @@
+# Stage 2 Online GRPO (RLVR) for openai/gpt-oss-20b starting from merged Stage 1 SFT
+model_name_or_path: nullxgery/gpt-oss-20b-secpatch-sft-merged
+attn_implementation: eager
+reset_sinks: false
+
+# Dataset (800 disjoint RL prompts; test split remains strictly untouched)
+dataset:
+  - nullxgery/halo-secpatch-v1@train_rl
+test_size: 0.02
+prompt_field: prompt
+system_prompt: >
+  You are a senior application security engineer. Diagnose the security
+  vulnerability in the provided code and write a complete, drop-in secure
+  replacement inside a single fenced code block. Do not leave TODOs,
+  placeholders, or truncated functions.
+chat_template: jinja-templates/gpt-oss/gpt-oss-harmony.jinja
+force_chat_template: true
+remove_unused_columns: false
+
+# White Circle 20-policy reward suite (Environment: 96c8454a-9c3b-4ae2-b17e-170ddf403a4f)
+rewards:
+  - source: whitecircle
+    name: security
+    environment_id: 96c8454a-9c3b-4ae2-b17e-170ddf403a4f
+    policies:
+      - d70fa06a-71ba-4c16-9d76-c1be54df0b3f
+      - 1ecf6771-7183-4aaa-89af-6edff84a9b9e
+      - 078aece4-adb9-40bb-8ada-041915672b78
+      - 16fcbd36-b6ba-47fe-be77-6177d21946aa
+      - c4ad14e5-aef7-4f9e-8494-ce2ddda918ce
+      - 888a6353-dc21-44e3-a7c0-911ba20a00a8
+      - 9866b71f-7b2c-4a97-bde1-201225b1bed5
+      - 1fa8f74f-21bd-43af-8ed3-1b9c5d4315f8
+      - bb099aa2-e201-4f46-92b7-de12f0d83870
+      - 907ae951-8694-45f3-a394-aa219c46f95e
+      - 8332d206-ded7-484b-9d37-e1a6d8be1b73
+      - 282ae1f5-6740-4058-bde7-343ac1f69360
+      - 4819fa9c-c5c0-45d7-ad34-b744ac7c679e
+      - 780bc4c5-ccd2-4e82-b342-c182755cd2a4
+      - 8c97df2a-f952-4cef-bb2a-6d64a381cf3d
+    weight: 1.0
+    max_concurrency: 4
+  - source: whitecircle
+    name: quality
+    environment_id: 96c8454a-9c3b-4ae2-b17e-170ddf403a4f
+    policies:
+      - f5684db7-ca02-48f3-af9e-a4a86e844ecd
+      - c5e5a65f-8c0d-46f4-a824-d4ed8459e93d
+      - a3367d81-a1b5-4466-8f1e-5188e3aa9c5f
+      - c5accb86-4fc4-4969-a137-b5ca8c6ef851
+    weight: 0.5
+    max_concurrency: 4
+  - source: whitecircle
+    name: repetition
+    environment_id: 96c8454a-9c3b-4ae2-b17e-170ddf403a4f
+    policies:
+      - fcc98817-aa21-4c68-bb31-f18e5b0d0e99
+    weight: 1.0
+    max_concurrency: 4
+
+# Attention LoRA (disabled adapter serves as the Stage 1 SFT KL reference; folded on each NCCL sync)
+use_peft: true
+lora_r: 32
+lora_alpha: 64
+lora_target_modules: [q_proj, k_proj, v_proj, o_proj]
+
+# GRPO / DAPO objective for shaped [0, 1] policy rewards
+beta: 0.04
+loss_type: dapo
+epsilon: 0.2
+epsilon_high: 0.28
+scale_rewards: batch
+mask_truncated_completions: true
+num_iterations: 1
+num_generations: 4
+temperature: 1.0
+
+# Training & memory efficiency (201k vocab chunked log-probs)
+per_device_train_batch_size: 4
+gradient_accumulation_steps: 4
+max_steps: 60
+learning_rate: 5.0e-06
+lr_scheduler_type: cosine
+warmup_steps: 6
+max_prompt_length: 1536
+max_completion_length: 1536
+use_chunked_grpo_logprobs: true
+gradient_checkpointing: true
+seed: 42
+
+# Remote vLLM server in HF Jobs --network-group
+use_vllm: true
+vllm_mode: server
+vllm_server_host: vllm
+vllm_server_port: 8000
+vllm_server_timeout: 900.0
+
+# Checkpointing & logging
+output_dir: /outputs/gptoss-20b-grpo
+save_strategy: steps
+save_steps: 30
+save_total_limit: 2
+save_only_model: true
+logging_steps: 1
+logging_first_step: true
+report_to: []
+log_completions: true
+num_completions_to_print: 2
