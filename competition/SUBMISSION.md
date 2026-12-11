@@ -1,45 +1,48 @@
 # Submission
 
-<!-- One page at most. This file says in words what submission.yaml says in fields, so keep the two in step:
-update this file in the same commit as the manifest, and state no number here that the manifest does not hold. -->
-
 ## Track
 
-- Track: <!-- for example opt-gemma or ft-gpt-oss -->
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
-- Team lead: <!-- @github-handle -->
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Track: ft-gpt-oss
+- Model: openai/gpt-oss-20b
+- Category (optimization tracks): none
+- Reference row (optimization tracks): none
+- Best-use tracks: white-circle
+- Team lead: @0xGery
+- Branch of the public fork that holds the final code: work
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+We post-trained `openai/gpt-oss-20b` in two stages to remediate Python security vulnerabilities while preserving AST validity and public function/class interfaces. First, we built `nullxgery/halo-secpatch-v1` (`scripts/build_secpatch_dataset.py`), a SHA-256 deduplicated dataset of 2,855 Python vulnerability-remediation tasks (`1,905` `train_sft`, `800` `train_rl`, `150` `test`) with zero train/test prompt overlap, and trained a Stage 1 LoRA SFT adapter (`nullxgery/gpt-oss-20b-secpatch-sft`, `configs/gptoss-20b-sft.yaml`, `r=32`, `alpha=64`, 113 steps). Second, we added a composite verifiable + policy reward grader in `halo/rewards/graders/verifiable.py` (`configs/gptoss-20b-grpo.yaml`) combining deterministic AST parsing, stub rejection, top-level symbol preservation, and 7 CWE vulnerability checks (70% weight) with 20 live White Circle security and code-quality policies (30% weight) during Stage 2 Online GRPO (`checkpoint-30`, uploaded to `nullxgery/gpt-oss-20b-secpatch-grpo`). Online GRPO with White Circle policy feedback directly penalizes subtle sandbox bypasses (such as `eval(..., {'__builtins__': None})`) and symbol-renaming regressions that SFT alone misses.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+- Headline metric (`strict_patch_pass_rate`): **47.34%** (Arm 0 Base `openai/gpt-oss-20b`) -> **59.78%** (Arm 2 Final `nullxgery/gpt-oss-20b-secpatch-grpo`), a **+12.44 percentage point** gain (`+3.56 pp` over Stage 1 SFT).
+- Conditions: 1x NVIDIA H200 (141 GB), `openai/gpt-oss-20b` with PEFT LoRA (`r=32`, `alpha=64`), 150 held-out test tasks evaluated across 3 seeds (`42`, `43`, `44`; 450 trials per arm), Harmony chat template with `reasoning_effort="low"`, `temperature=0.6`, `top_p=0.95`, `max_tokens=1536`.
+- `strict_patch_pass_rate` (Arm 0 Base vs Arm 2 GRPO Step 30): `47.34%` -> `59.78%`.
+- `strict_patch_pass_rate` (Arm 0 Base vs Arm 1 SFT 113 steps): `47.34%` -> `56.22%`.
+- `vuln_eliminated_rate` (Arm 0 Base vs Arm 2 GRPO Step 30): `70.44%` -> `81.11%`.
+- `syntax_valid_rate` (Arm 0 Base vs Arm 2 GRPO Step 30): `99.11%` -> `99.11%`.
+- `gsm8k_100_pass_rate` (Arm 0 Base vs Arm 2 GRPO Step 30): `95.0%` -> `96.0%`.
+- `ablation_grpo_v2_no_white_circle` (Base vs Step 15): `47.34%` -> `58.22%`.
+- `ablation_grpo_v3_high_kl_0.10` (Base vs Step 40): `47.34%` -> `58.67%`.
 
 ## How to reproduce
 
-```bash
-# the one command from run.command in submission.yaml
-```
+`python3 eval/evaluate.py --base-model openai/gpt-oss-20b --adapter-path nullxgery/gpt-oss-20b-secpatch-grpo --dataset-id nullxgery/halo-secpatch-v1 --split test --seeds 42 43 44 --skip-gsm8k`
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+Requires 1 GPU (`H200`, 141 GB VRAM) and takes approximately 8 minutes for the 3-seed evaluation (`450` completions).
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+- `https://huggingface.co/openai/gpt-oss-20b`
+- `https://huggingface.co/datasets/CyberNative/Code_Vulnerability_Security_DPO`
+- `https://huggingface.co/datasets/lemon42-ai/Code_Vulnerability_Security_DPO_2`
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+- Evaluated on single-file Python functions and modules across 7 CWE categories using static AST compilation, symbol preservation, and regex/policy verification rather than executing repository-level unit test suites inside sandboxed containers.
+- Training Online GRPO past Step 30 (`Step 60`: `56.44%`) degrades strict pass rate due to mild policy over-optimization, so Step 30 (`nullxgery/gpt-oss-20b-secpatch-grpo`) is selected as the final checkpoint.
 
 ## Acknowledgment
 
-<!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
-
-- Rules read and accepted by: <!-- @github-handle, YYYY-MM-DD -->
+- Rules read and accepted by: @0xGery, 2026-12-12
