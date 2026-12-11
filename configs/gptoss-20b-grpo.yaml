@@ -88,10 +88,10 @@ use_chunked_grpo_logprobs: true
 gradient_checkpointing: true
 seed: 42
 
-# Remote vLLM server in HF Jobs --network-group
+# Local vLLM server inside single-container h200x2
 use_vllm: true
 vllm_mode: server
-vllm_server_host: vllm
+vllm_server_host: 127.0.0.1
 vllm_server_port: 8000
 vllm_server_timeout: 900.0
 
