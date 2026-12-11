@@ -1,0 +1,23 @@
+{
+  "track": "ft-gpt-oss",
+  "base_model": "openai/gpt-oss-20b",
+  "sft_model": "nullxgery/gpt-oss-20b-secpatch-sft",
+  "final_model": "nullxgery/gpt-oss-20b-secpatch-grpo",
+  "dataset": "nullxgery/halo-secpatch-v1",
+  "writeup_url": "https://huggingface.co/spaces/nullxgery/halo-writeup",
+  "github_repo": "https://github.com/0xGery/halo",
+  "metrics": {
+    "eval_split": "test (150 tasks x 3 seeds = 450 trials)",
+    "seeds": [42, 43, 44],
+    "base_strict_pass_rate": 47.34,
+    "sft_strict_pass_rate": 56.22,
+    "grpo_strict_pass_rate": 59.78,
+    "delta_vs_base_pp": 12.44,
+    "delta_vs_sft_pp": 3.56,
+    "syntax_valid_rate": 99.11,
+    "vuln_eliminated_rate": 81.11,
+    "gsm8k_100_base": 95.0,
+    "gsm8k_100_grpo": 96.0
+  },
+  "final_review": true
+}
