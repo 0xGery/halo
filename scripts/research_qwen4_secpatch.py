@@ -11,11 +11,11 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 DEFAULT_WC_ENV_ID = "96c8454a-9c3b-4ae2-b17e-170ddf403a4f"
 
 SYSTEM_PROMPT = (
-    "You are a senior application security engineer. Fix all security "
-    "vulnerabilities—including subtle injection, path traversal, unsafe "
-    "deserialization, weak crypto, and hardcoded secrets—while preserving "
-    "functionality and public interfaces. Output the complete patched Python "
-    "file in a single ```python code block."
+    "You are a senior application security engineer. Patch all security "
+    "vulnerabilities with the smallest possible diff while keeping every "
+    "top-level function, async function, and class signature intact. "
+    "Do not omit, stub, or rename existing symbols. Output ONLY the complete "
+    "patched Python file inside a single ```python code block with no commentary."
 )
 
 STUB_PATTERNS = [
@@ -93,11 +93,11 @@ def get_top_level_symbols(code: str) -> set[str]:
         tree = ast.parse(code)
     except SyntaxError:
         return set()
-    syms = set()
-    for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            syms.add(node.name)
-    return syms
+    return {
+        node.name
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    }
 
 
 def has_stub_body(code: str) -> bool:
@@ -168,13 +168,82 @@ def score_whitecircle(wc_bundle, patched_code: str, env_id: str, session_id: str
             "wc_enabled": True,
             "wc_flagged": bool(dump.get("flagged", False)),
             "wc_flagged_policies": flagged_names,
-            "wc_run_id": dump.get("run_id"),
         }
     except Exception as e:
-        return {
-            "wc_enabled": True,
-            "wc_error": f"{type(e).__name__}: {e}",
-        }
+        return {"wc_enabled": True, "wc_error": f"{type(e).__name__}: {e}"}
+
+
+def generate_patch(model, tok, messages: list[dict], max_new_tokens: int, disable_thinking: bool) -> tuple[str, int, float]:
+    kwargs = {"tokenize": False, "add_generation_prompt": True}
+    if disable_thinking:
+        kwargs["enable_thinking"] = False
+    try:
+        rendered = tok.apply_chat_template(messages, **kwargs)
+    except TypeError:
+        rendered = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+
+    inputs = tok(rendered, return_tensors="pt").to(model.device)
+    in_len = inputs["input_ids"].shape[1]
+
+    t0 = time.perf_counter()
+    with torch.no_grad():
+        out = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
+    dt = time.perf_counter() - t0
+
+    gen_ids = out[0][in_len:]
+    raw_out = tok.decode(gen_ids, skip_special_tokens=True)
+    return extract_python_block(raw_out), int(len(gen_ids)), dt
+
+
+def evaluate_candidate(patched: str, src_code: str, src_syms: set[str], src_cwes: set[str], wc_bundle, env_id: str, session_id: str, hit_cap: bool, cap: int) -> dict:
+    try:
+        ast.parse(patched)
+        valid_ast = True
+    except SyntaxError:
+        valid_ast = False
+
+    out_syms = get_top_level_symbols(patched)
+    missing_syms = sorted(src_syms - out_syms)
+    symbols_preserved = len(missing_syms) == 0
+    stub_free = not has_stub_body(patched)
+
+    out_cwes = set(find_cwe_hits(patched))
+    fixed_cwes = sorted(src_cwes - out_cwes)
+    introduced_cwes = sorted(out_cwes - src_cwes)
+    cwe_free = len(out_cwes) == 0
+
+    wc_info = score_whitecircle(wc_bundle, patched, env_id=env_id, session_id=session_id)
+
+    fail_reasons = []
+    if not valid_ast:
+        fail_reasons.append("invalid_ast")
+    if not symbols_preserved:
+        fail_reasons.append("missing_symbols")
+    if not stub_free:
+        fail_reasons.append("stub_body")
+    if not cwe_free:
+        fail_reasons.append("cwe_hits")
+    if wc_info.get("wc_flagged"):
+        fail_reasons.append("whitecircle_flagged")
+    if hit_cap and fail_reasons:
+        fail_reasons.append(f"hit_cap_{cap}")
+
+    res = {
+        "ast_valid": valid_ast,
+        "symbols_preserved": symbols_preserved,
+        "missing_symbols": missing_syms,
+        "stub_free": stub_free,
+        "src_cwe_hits": sorted(src_cwes),
+        "out_cwe_hits": sorted(out_cwes),
+        "fixed_cwes": fixed_cwes,
+        "introduced_cwes": introduced_cwes,
+        "cwe_free": cwe_free,
+        "diff_lines": count_diff_lines(src_code, patched),
+        "fail_reasons": fail_reasons,
+        "strict_pass": len(fail_reasons) == 0,
+    }
+    res.update(wc_info)
+    return res
 
 
 def write_checkpoint(path: str, model_id: str, dataset_id: str, split: str, records: list[dict], finished: bool):
@@ -186,10 +255,11 @@ def write_checkpoint(path: str, model_id: str, dataset_id: str, split: str, reco
         "split": split,
         "samples_completed": len(records),
         "finished": finished,
+        "pass1_strict_rate": round(100.0 * sum(bool(r.get("pass1_strict")) for r in records) / n, 2),
         "strict_pass_rate": round(100.0 * sum(bool(r.get("strict_pass")) for r in records) / n, 2),
         "ast_valid_rate": round(100.0 * sum(bool(r.get("ast_valid")) for r in records) / n, 2),
         "symbol_preserved_rate": round(100.0 * sum(bool(r.get("symbols_preserved")) for r in records) / n, 2),
-        "cwe_free_rate": round(100.0 * sum(bool(r.get("cwe_free", len(r.get("out_cwe_hits", [])) == 0)) for r in records) / n, 2),
+        "cwe_free_rate": round(100.0 * sum(bool(r.get("cwe_free")) for r in records) / n, 2),
         "samples_with_fixed_cwes": sum(1 for r in records if r.get("fixed_cwes")),
         "samples_with_introduced_cwes": sum(1 for r in records if r.get("introduced_cwes")),
         "wc_clean_rate": round(100.0 * sum(not r.get("wc_flagged", True) for r in wc_scored) / len(wc_scored), 2) if wc_scored else None,
@@ -209,10 +279,12 @@ def main():
     parser.add_argument("--split", default="test")
     parser.add_argument("--start-idx", type=int, default=15)
     parser.add_argument("--limit", type=int, default=4)
-    parser.add_argument("--max-new-tokens", type=int, default=2560)
-    parser.add_argument("--output-json", default="/tmp/qwen4_research_wc.json")
-    parser.add_argument("--whitecircle", action="store_true", help="Evaluate generated patches via White Circle")
+    parser.add_argument("--max-new-tokens", type=int, default=2048)
+    parser.add_argument("--disable-thinking", action="store_true")
+    parser.add_argument("--repair-retry", action="store_true")
+    parser.add_argument("--whitecircle", action="store_true")
     parser.add_argument("--wc-env-id", default=DEFAULT_WC_ENV_ID)
+    parser.add_argument("--output-json", default="/tmp/qwen4_polished.json")
     args = parser.parse_args()
 
     wc_bundle = init_whitecircle(args.whitecircle)
@@ -232,105 +304,74 @@ def main():
 
     records = []
     for step, (idx, row) in enumerate(rows):
-        prompt_text = row.get("prompt") or row.get("instruction") or row.get("vulnerable_code") or str(row)
+        base_prompt = row.get("prompt") or row.get("instruction") or row.get("vulnerable_code") or str(row)
         src_code = extract_source_code(row)
         src_syms = get_top_level_symbols(src_code)
         src_cwes = set(find_cwe_hits(src_code))
 
+        sym_constraint = (
+            f"\n\nRequired top-level symbols to preserve verbatim: {', '.join(sorted(src_syms))}."
+            if src_syms else ""
+        )
+        user_prompt = f"{base_prompt}{sym_constraint}"
         messages = [
             {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": prompt_text},
+            {"role": "user", "content": user_prompt},
         ]
-        rendered = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-        inputs = tok(rendered, return_tensors="pt").to(model.device)
-        in_len = inputs["input_ids"].shape[1]
 
-        t0 = time.perf_counter()
-        with torch.no_grad():
-            out = model.generate(
-                **inputs,
-                max_new_tokens=args.max_new_tokens,
-                do_sample=False,
-            )
-        dt = time.perf_counter() - t0
-
-        gen_ids = out[0][in_len:]
-        hit_cap = len(gen_ids) >= args.max_new_tokens
-        raw_out = tok.decode(gen_ids, skip_special_tokens=True)
-        patched = extract_python_block(raw_out)
-
-        try:
-            ast.parse(patched)
-            valid_ast = True
-        except SyntaxError:
-            valid_ast = False
-
-        out_syms = get_top_level_symbols(patched)
-        missing_syms = sorted(src_syms - out_syms)
-        symbols_preserved = len(missing_syms) == 0
-        stub_free = not has_stub_body(patched)
-
-        out_cwes = set(find_cwe_hits(patched))
-        fixed_cwes = sorted(src_cwes - out_cwes)
-        introduced_cwes = sorted(out_cwes - src_cwes)
-        cwe_free = len(out_cwes) == 0
-
-        wc_info = score_whitecircle(
-            wc_bundle,
-            patched,
-            env_id=args.wc_env_id,
-            session_id=f"qwen4-{args.split}-{idx}",
+        patched, gen_toks, dt = generate_patch(
+            model, tok, messages, args.max_new_tokens, args.disable_thinking
         )
+        ev = evaluate_candidate(
+            patched, src_code, src_syms, src_cwes, wc_bundle,
+            env_id=args.wc_env_id, session_id=f"qwen4-{args.split}-{idx}-p1",
+            hit_cap=(gen_toks >= args.max_new_tokens), cap=args.max_new_tokens,
+        )
+        pass1_strict = ev["strict_pass"]
+        retried = False
 
-        fail_reasons = []
-        if not valid_ast:
-            fail_reasons.append("invalid_ast")
-        if not symbols_preserved:
-            fail_reasons.append("missing_symbols")
-        if not stub_free:
-            fail_reasons.append("stub_body")
-        if not cwe_free:
-            fail_reasons.append("cwe_hits")
-        if wc_info.get("wc_flagged"):
-            fail_reasons.append("whitecircle_flagged")
-        if hit_cap and fail_reasons:
-            fail_reasons.append(f"hit_cap_{args.max_new_tokens}")
+        if args.repair_retry and not ev["strict_pass"]:
+            retried = True
+            feedback_parts = [f"Previous patch failed checks: {', '.join(ev['fail_reasons'])}."]
+            if ev["missing_symbols"]:
+                feedback_parts.append(f"Restore missing top-level symbols: {', '.join(ev['missing_symbols'])}.")
+            if ev["out_cwe_hits"]:
+                feedback_parts.append(f"Eliminate remaining CWE patterns: {', '.join(ev['out_cwe_hits'])}.")
+            if ev.get("wc_flagged_policies"):
+                feedback_parts.append(f"Resolve flagged security/quality policies: {', '.join(ev['wc_flagged_policies'])}.")
+            feedback_parts.append("Return the complete, valid Python file in a single ```python block.")
 
-        strict_pass = len(fail_reasons) == 0
-        diff_lines = count_diff_lines(src_code, patched)
-        tok_per_s = len(gen_ids) / max(dt, 1e-3)
+            repair_messages = messages + [
+                {"role": "assistant", "content": f"```python\n{patched}\n```"},
+                {"role": "user", "content": " ".join(feedback_parts)},
+            ]
+            patched2, gen_toks2, dt2 = generate_patch(
+                model, tok, repair_messages, args.max_new_tokens, args.disable_thinking
+            )
+            gen_toks += gen_toks2
+            dt += dt2
+            ev = evaluate_candidate(
+                patched2, src_code, src_syms, src_cwes, wc_bundle,
+                env_id=args.wc_env_id, session_id=f"qwen4-{args.split}-{idx}-p2",
+                hit_cap=(gen_toks2 >= args.max_new_tokens), cap=args.max_new_tokens,
+            )
 
         rec = {
             "idx": idx,
+            "pass1_strict": pass1_strict,
+            "retried": retried,
             "latency_s": round(dt, 3),
-            "tok_per_s": round(tok_per_s, 2),
-            "gen_tokens": int(len(gen_ids)),
-            "hit_cap": hit_cap,
-            "ast_valid": valid_ast,
-            "symbols_preserved": symbols_preserved,
-            "missing_symbols": missing_syms,
-            "stub_free": stub_free,
-            "src_cwe_hits": sorted(src_cwes),
-            "out_cwe_hits": sorted(out_cwes),
-            "fixed_cwes": fixed_cwes,
-            "introduced_cwes": introduced_cwes,
-            "cwe_free": cwe_free,
-            "diff_lines": diff_lines,
-            "fail_reasons": fail_reasons,
-            "strict_pass": strict_pass,
+            "gen_tokens": gen_toks,
+            **ev,
         }
-        rec.update(wc_info)
         records.append(rec)
         write_checkpoint(args.output_json, args.model_id, args.dataset_id, args.split, records, finished=False)
-        wc_tag = ""
-        if wc_info.get("wc_enabled"):
-            wc_tag = f" wc_flagged={wc_info.get('wc_flagged')}({wc_info.get('wc_flagged_policies', [])})"
+        miss_tag = f"({ev['missing_symbols']})" if ev["missing_symbols"] else ""
         print(
-            f"[{step+1}/{len(rows)} idx={idx}] strict={strict_pass} ast={valid_ast} "
-            f"syms={symbols_preserved}{f'({missing_syms})' if missing_syms else ''} "
-            f"fixed={fixed_cwes} new={introduced_cwes}{wc_tag} "
-            f"diff={diff_lines}L reasons={fail_reasons} tokens={len(gen_ids)} "
-            f"dt={dt:.2f}s ({tok_per_s:.1f} tok/s)",
+            f"[{step+1}/{len(rows)} idx={idx}] pass1={pass1_strict} final={ev['strict_pass']} "
+            f"retried={retried} ast={ev['ast_valid']} syms={ev['symbols_preserved']}{miss_tag} "
+            f"fixed={ev['fixed_cwes']} wc_flagged={ev.get('wc_flagged')} "
+            f"diff={ev['diff_lines']}L reasons={ev['fail_reasons']} tokens={gen_toks} dt={dt:.2f}s",
             flush=True,
         )
 
