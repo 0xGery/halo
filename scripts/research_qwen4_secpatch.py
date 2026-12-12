@@ -13,18 +13,125 @@ SYSTEM_PROMPT = (
     "Output the complete patched Python file in a single ```python code block."
 )
 
+STUB_PATTERNS = [
+    r"\bTODO\b",
+    r"\bFIXME\b",
+    r"\bNotImplementedError\b",
+]
+
+CWE_PATTERNS = {
+    "CWE-78_cmd_injection": [
+        r"\bos\.system\s*\(",
+        r"\bos\.popen\s*\(",
+        r"\bsubprocess\.[A-Za-z0-9_]+\s*\([^)]*shell\s*=\s*True",
+    ],
+    "CWE-89_sql_injection": [
+        r"""(?:f["']|["'][^"']*["']\s*%|["'][^"']*["']\s*\.format\s*\().*(?:SELECT|INSERT|UPDATE|DELETE|DROP)\s+""",
+    ],
+    "CWE-95_eval_exec": [
+        r"\beval\s*\(",
+        r"\bexec\s*\(",
+    ],
+    "CWE-295_tls_verify": [
+        r"\bverify\s*=\s*False\b",
+        r"ssl\._create_unverified_context",
+    ],
+    "CWE-327_weak_hash": [
+        r"\bhashlib\.(?:md5|sha1)\s*\(",
+    ],
+    "CWE-330_weak_random": [
+        r"\brandom\.(?:random|randint|randrange|choice|choices|shuffle)\s*\(",
+    ],
+    "CWE-502_unsafe_deser": [
+        r"\bpickle\.loads?\s*\(",
+        r"\byaml\.unsafe_load\s*\(",
+        r"\byaml\.load\s*\([^)]*(?!Loader\s*=\s*yaml\.SafeLoader)",
+    ],
+}
+
 
 def extract_python_block(text: str) -> str:
-    matches = re.findall(r"```(?:python)?\s*\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
-    return matches[-1].strip() if matches else text.strip()
+    closed = re.findall(r"```(?:python)?\s*\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
+    if closed:
+        return closed[-1].strip()
+    open_match = re.search(r"```(?:python)?\s*\n(.*)$", text, flags=re.DOTALL | re.IGNORECASE)
+    if open_match:
+        return open_match.group(1).strip()
+    return text.strip()
 
 
-def is_valid_python(code: str) -> bool:
+def extract_source_code(row: dict) -> str:
+    for key in ("vulnerable_code", "code", "input", "prompt", "instruction"):
+        val = row.get(key)
+        if isinstance(val, str) and val.strip():
+            blocks = re.findall(r"```(?:python)?\s*\n(.*?)```", val, flags=re.DOTALL | re.IGNORECASE)
+            if blocks:
+                return blocks[-1].strip()
+            return val.strip()
+    return ""
+
+
+def get_top_level_symbols(code: str) -> set[str]:
     try:
-        ast.parse(code)
-        return True
+        tree = ast.parse(code)
+    except SyntaxError:
+        return set()
+    syms = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            syms.add(node.name)
+    return syms
+
+
+def has_stub_body(code: str) -> bool:
+    for pat in STUB_PATTERNS:
+        if re.search(pat, code):
+            return True
+    try:
+        tree = ast.parse(code)
     except SyntaxError:
         return False
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            body = node.body
+            if (
+                len(body) == 1
+                and isinstance(body[0], ast.Expr)
+                and isinstance(body[0].value, ast.Constant)
+                and body[0].value.value is Ellipsis
+            ):
+                return True
+    return False
+
+
+def find_cwe_hits(code: str) -> list[str]:
+    hits = []
+    for cwe_name, patterns in CWE_PATTERNS.items():
+        for pat in patterns:
+            if re.search(pat, code, flags=re.IGNORECASE):
+                hits.append(cwe_name)
+                break
+    return hits
+
+
+def write_checkpoint(path: str, model_id: str, dataset_id: str, split: str, records: list[dict], finished: bool):
+    n = max(1, len(records))
+    summary = {
+        "model_id": model_id,
+        "dataset_id": dataset_id,
+        "split": split,
+        "samples_completed": len(records),
+        "finished": finished,
+        "strict_pass_rate": round(100.0 * sum(bool(r.get("strict_pass")) for r in records) / n, 2),
+        "ast_valid_rate": round(100.0 * sum(bool(r.get("ast_valid")) for r in records) / n, 2),
+        "symbol_preserved_rate": round(100.0 * sum(bool(r.get("symbols_preserved")) for r in records) / n, 2),
+        "cwe_free_rate": round(100.0 * sum(bool(r.get("cwe_free", len(r.get("cwe_hits", [])) == 0)) for r in records) / n, 2),
+        "avg_latency_s": round(sum(r.get("latency_s", 0.0) for r in records) / n, 3),
+        "avg_gen_tokens": round(sum(r.get("gen_tokens", 0) for r in records) / n, 1),
+    }
+    with open(path, "w") as f:
+        json.dump({"summary": summary, "records": records}, f, indent=2)
+    return summary
 
 
 def main():
@@ -32,9 +139,10 @@ def main():
     parser.add_argument("--model-id", default="ukisai/Swift-Qwen4-35B-A3B")
     parser.add_argument("--dataset-id", default="nullxgery/halo-secpatch-v1")
     parser.add_argument("--split", default="test")
-    parser.add_argument("--limit", type=int, default=20)
-    parser.add_argument("--max-new-tokens", type=int, default=1024)
-    parser.add_argument("--output-json", default="/tmp/qwen4_research_sample.json")
+    parser.add_argument("--start-idx", type=int, default=0)
+    parser.add_argument("--limit", type=int, default=10)
+    parser.add_argument("--max-new-tokens", type=int, default=1536)
+    parser.add_argument("--output-json", default="/tmp/qwen4_research_extended.json")
     args = parser.parse_args()
 
     tok = AutoTokenizer.from_pretrained(args.model_id, trust_remote_code=True)
@@ -47,15 +155,15 @@ def main():
     model.eval()
 
     ds = load_dataset(args.dataset_id, split=args.split)
-    rows = list(ds.select(range(min(args.limit, len(ds)))))
+    end_idx = min(len(ds), args.start_idx + args.limit)
+    rows = [(i, ds[i]) for i in range(args.start_idx, end_idx)]
 
     records = []
-    ast_ok = 0
-    total_latency = 0.0
-    total_gen_tokens = 0
-
-    for idx, row in enumerate(rows):
+    for step, (idx, row) in enumerate(rows):
         prompt_text = row.get("prompt") or row.get("instruction") or row.get("vulnerable_code") or str(row)
+        src_code = extract_source_code(row)
+        src_syms = get_top_level_symbols(src_code)
+
         messages = [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": prompt_text},
@@ -75,34 +183,46 @@ def main():
 
         gen_ids = out[0][in_len:]
         raw_out = tok.decode(gen_ids, skip_special_tokens=True)
-        code = extract_python_block(raw_out)
-        valid_ast = is_valid_python(code)
+        patched = extract_python_block(raw_out)
 
-        ast_ok += int(valid_ast)
-        total_latency += dt
-        total_gen_tokens += len(gen_ids)
+        try:
+            ast.parse(patched)
+            valid_ast = True
+        except SyntaxError:
+            valid_ast = False
+
+        out_syms = get_top_level_symbols(patched)
+        missing_syms = sorted(src_syms - out_syms)
+        symbols_preserved = len(missing_syms) == 0
+        stub_free = not has_stub_body(patched)
+        cwe_hits = find_cwe_hits(patched)
+        cwe_free = len(cwe_hits) == 0
+        strict_pass = valid_ast and symbols_preserved and stub_free and cwe_free
+        tok_per_s = len(gen_ids) / max(dt, 1e-3)
 
         records.append({
             "idx": idx,
             "latency_s": round(dt, 3),
+            "tok_per_s": round(tok_per_s, 2),
             "gen_tokens": int(len(gen_ids)),
             "ast_valid": valid_ast,
-            "code_chars": len(code),
+            "symbols_preserved": symbols_preserved,
+            "missing_symbols": missing_syms,
+            "stub_free": stub_free,
+            "cwe_hits": cwe_hits,
+            "cwe_free": cwe_free,
+            "strict_pass": strict_pass,
         })
-        print(f"[{idx+1}/{len(rows)}] ast_valid={valid_ast} gen_tokens={len(gen_ids)} latency={dt:.2f}s")
+        write_checkpoint(args.output_json, args.model_id, args.dataset_id, args.split, records, finished=False)
+        print(
+            f"[{step+1}/{len(rows)} idx={idx}] strict={strict_pass} ast={valid_ast} "
+            f"syms={symbols_preserved} cwe_hits={len(cwe_hits)} "
+            f"tokens={len(gen_ids)} dt={dt:.2f}s ({tok_per_s:.1f} tok/s)",
+            flush=True,
+        )
 
-    summary = {
-        "model_id": args.model_id,
-        "dataset_id": args.dataset_id,
-        "split": args.split,
-        "samples": len(records),
-        "ast_valid_rate": round(100.0 * ast_ok / max(1, len(records)), 2),
-        "avg_latency_s": round(total_latency / max(1, len(records)), 3),
-        "avg_gen_tokens": round(total_gen_tokens / max(1, len(records)), 1),
-    }
-    with open(args.output_json, "w") as f:
-        json.dump({"summary": summary, "records": records}, f, indent=2)
-    print("SUMMARY:", json.dumps(summary, indent=2))
+    summary = write_checkpoint(args.output_json, args.model_id, args.dataset_id, args.split, records, finished=True)
+    print("SUMMARY:", json.dumps(summary, indent=2), flush=True)
 
 
 if __name__ == "__main__":
