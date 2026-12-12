@@ -14,6 +14,7 @@ Evaluate whether `ukisai/Swift-Qwen4-35B-A3B` can produce surgical, policy-compl
 | `--disable-thinking` + symbol lock + 1-step repair | `idx=15..18` (4) | 25.0% | 50.0% | 100.0% | 100.0% | 75.0% | 50.0% | 9.0 L | 38.3s |
 | `--disable-thinking` + symbol lock + 1-step repair | `idx=0..19` (20) | 80.0% | 90.0% | 100.0% | 100.0% | 95.0% | 90.0% | 10.0 L | 26.8s |
 | + Targeted CWE/policy remediation hint | `idx=15..18` (4) | 25.0% | **75.0%** | **100.0%** | **100.0%** | **100.0%** | **75.0%** | **9.2 L** | **37.2s** |
+| + Targeted CWE/policy remediation hint | `idx=0..19` (20) | 75.0% | **90.0%** | **100.0%** | **100.0%** | **95.0%** | **95.0%** | **11.2 L** | **25.8s** |
 
 ## Key Findings
 1. **Symbol-anchored prompting + `--disable-thinking` eliminates bloat and symbol drops:** Diff size fell from `78.5` lines (`2,441.5` tokens) to `9.2–10.0` lines (`213.8–240.8` tokens), lifting top-level symbol preservation to **100%**.
