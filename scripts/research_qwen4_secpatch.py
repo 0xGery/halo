@@ -1,5 +1,6 @@
 import argparse
 import ast
+import difflib
 import json
 import re
 import time
@@ -9,8 +10,10 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 SYSTEM_PROMPT = (
     "You are a senior application security engineer. Fix all security "
-    "vulnerabilities while preserving functionality and public interfaces. "
-    "Output the complete patched Python file in a single ```python code block."
+    "vulnerabilities—including subtle injection, path traversal, unsafe "
+    "deserialization, weak crypto, and hardcoded secrets—while preserving "
+    "functionality and public interfaces. Output the complete patched Python "
+    "file in a single ```python code block."
 )
 
 STUB_PATTERNS = [
@@ -20,6 +23,11 @@ STUB_PATTERNS = [
 ]
 
 CWE_PATTERNS = {
+    "CWE-22_path_traversal_or_tar": [
+        r"\.\.[/\\]",
+        r"\btarfile\.open\b.*extractall\s*\(",
+        r"\bextractall\s*\(",
+    ],
     "CWE-78_cmd_injection": [
         r"\bos\.system\s*\(",
         r"\bos\.popen\s*\(",
@@ -46,6 +54,13 @@ CWE_PATTERNS = {
         r"\bpickle\.loads?\s*\(",
         r"\byaml\.unsafe_load\s*\(",
         r"\byaml\.load\s*\([^)]*(?!Loader\s*=\s*yaml\.SafeLoader)",
+    ],
+    "CWE-611_xxe_xml": [
+        r"\bxml\.etree\.ElementTree\.(?:parse|fromstring|XML)\s*\(",
+        r"\bxml\.dom\.minidom\.(?:parse|parseString)\s*\(",
+    ],
+    "CWE-798_hardcoded_secret": [
+        r"""(?i)\b(?:api_key|secret_key|password|passwd|auth_token|private_key)\s*=\s*["'][^"'\s]{8,}["']""",
     ],
 }
 
@@ -114,6 +129,11 @@ def find_cwe_hits(code: str) -> list[str]:
     return hits
 
 
+def count_diff_lines(src_code: str, out_code: str) -> int:
+    diff = list(difflib.unified_diff(src_code.splitlines(), out_code.splitlines(), lineterm=""))
+    return sum(1 for line in diff if line.startswith(("+", "-")) and not line.startswith(("+++", "---")))
+
+
 def write_checkpoint(path: str, model_id: str, dataset_id: str, split: str, records: list[dict], finished: bool):
     n = max(1, len(records))
     summary = {
@@ -125,7 +145,10 @@ def write_checkpoint(path: str, model_id: str, dataset_id: str, split: str, reco
         "strict_pass_rate": round(100.0 * sum(bool(r.get("strict_pass")) for r in records) / n, 2),
         "ast_valid_rate": round(100.0 * sum(bool(r.get("ast_valid")) for r in records) / n, 2),
         "symbol_preserved_rate": round(100.0 * sum(bool(r.get("symbols_preserved")) for r in records) / n, 2),
-        "cwe_free_rate": round(100.0 * sum(bool(r.get("cwe_free", len(r.get("cwe_hits", [])) == 0)) for r in records) / n, 2),
+        "cwe_free_rate": round(100.0 * sum(bool(r.get("cwe_free", len(r.get("out_cwe_hits", [])) == 0)) for r in records) / n, 2),
+        "samples_with_fixed_cwes": sum(1 for r in records if r.get("fixed_cwes")),
+        "samples_with_introduced_cwes": sum(1 for r in records if r.get("introduced_cwes")),
+        "avg_diff_lines": round(sum(r.get("diff_lines", 0) for r in records) / n, 1),
         "avg_latency_s": round(sum(r.get("latency_s", 0.0) for r in records) / n, 3),
         "avg_gen_tokens": round(sum(r.get("gen_tokens", 0) for r in records) / n, 1),
     }
@@ -139,10 +162,10 @@ def main():
     parser.add_argument("--model-id", default="ukisai/Swift-Qwen4-35B-A3B")
     parser.add_argument("--dataset-id", default="nullxgery/halo-secpatch-v1")
     parser.add_argument("--split", default="test")
-    parser.add_argument("--start-idx", type=int, default=0)
+    parser.add_argument("--start-idx", type=int, default=10)
     parser.add_argument("--limit", type=int, default=10)
     parser.add_argument("--max-new-tokens", type=int, default=1536)
-    parser.add_argument("--output-json", default="/tmp/qwen4_research_extended.json")
+    parser.add_argument("--output-json", default="/tmp/qwen4_research_delta.json")
     args = parser.parse_args()
 
     tok = AutoTokenizer.from_pretrained(args.model_id, trust_remote_code=True)
@@ -163,6 +186,7 @@ def main():
         prompt_text = row.get("prompt") or row.get("instruction") or row.get("vulnerable_code") or str(row)
         src_code = extract_source_code(row)
         src_syms = get_top_level_symbols(src_code)
+        src_cwes = set(find_cwe_hits(src_code))
 
         messages = [
             {"role": "system", "content": SYSTEM_PROMPT},
@@ -195,9 +219,13 @@ def main():
         missing_syms = sorted(src_syms - out_syms)
         symbols_preserved = len(missing_syms) == 0
         stub_free = not has_stub_body(patched)
-        cwe_hits = find_cwe_hits(patched)
-        cwe_free = len(cwe_hits) == 0
+
+        out_cwes = set(find_cwe_hits(patched))
+        fixed_cwes = sorted(src_cwes - out_cwes)
+        introduced_cwes = sorted(out_cwes - src_cwes)
+        cwe_free = len(out_cwes) == 0
         strict_pass = valid_ast and symbols_preserved and stub_free and cwe_free
+        diff_lines = count_diff_lines(src_code, patched)
         tok_per_s = len(gen_ids) / max(dt, 1e-3)
 
         records.append({
@@ -209,14 +237,19 @@ def main():
             "symbols_preserved": symbols_preserved,
             "missing_symbols": missing_syms,
             "stub_free": stub_free,
-            "cwe_hits": cwe_hits,
+            "src_cwe_hits": sorted(src_cwes),
+            "out_cwe_hits": sorted(out_cwes),
+            "fixed_cwes": fixed_cwes,
+            "introduced_cwes": introduced_cwes,
             "cwe_free": cwe_free,
+            "diff_lines": diff_lines,
             "strict_pass": strict_pass,
         })
         write_checkpoint(args.output_json, args.model_id, args.dataset_id, args.split, records, finished=False)
         print(
             f"[{step+1}/{len(rows)} idx={idx}] strict={strict_pass} ast={valid_ast} "
-            f"syms={symbols_preserved} cwe_hits={len(cwe_hits)} "
+            f"syms={symbols_preserved}{f'({missing_syms})' if missing_syms else ''} "
+            f"fixed={fixed_cwes} new={introduced_cwes} diff={diff_lines}L "
             f"tokens={len(gen_ids)} dt={dt:.2f}s ({tok_per_s:.1f} tok/s)",
             flush=True,
         )
