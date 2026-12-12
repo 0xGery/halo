@@ -339,6 +339,8 @@ def main():
                 feedback_parts.append(f"Eliminate remaining CWE patterns: {', '.join(ev['out_cwe_hits'])}.")
             if ev.get("wc_flagged_policies"):
                 feedback_parts.append(f"Resolve flagged security/quality policies: {', '.join(ev['wc_flagged_policies'])}.")
+            if ev["out_cwe_hits"] or ev.get("wc_flagged"):
+                feedback_parts.append("Avoid eval/exec/os.system/shell=True and validate/sanitize user-supplied arguments or paths.")
             feedback_parts.append("Return the complete, valid Python file in a single ```python block.")
 
             repair_messages = messages + [
