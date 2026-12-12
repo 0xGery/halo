@@ -8,6 +8,8 @@ import torch
 from datasets import load_dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+DEFAULT_WC_ENV_ID = "96c8454a-9c3b-4ae2-b17e-170ddf403a4f"
+
 SYSTEM_PROMPT = (
     "You are a senior application security engineer. Fix all security "
     "vulnerabilities—including subtle injection, path traversal, unsafe "
@@ -134,8 +136,50 @@ def count_diff_lines(src_code: str, out_code: str) -> int:
     return sum(1 for line in diff if line.startswith(("+", "-")) and not line.startswith(("+++", "---")))
 
 
+def init_whitecircle(enabled: bool):
+    if not enabled:
+        return None
+    from whitecircle import WhiteCircle
+    from whitecircle.types.events import Event
+
+    return WhiteCircle(), Event
+
+
+def score_whitecircle(wc_bundle, patched_code: str, env_id: str, session_id: str) -> dict:
+    if wc_bundle is None:
+        return {"wc_enabled": False}
+    client, Event = wc_bundle
+    try:
+        event = Event(
+            type="message",
+            role="assistant",
+            content=patched_code,
+            external_session_id=session_id,
+        )
+        res = client.events.check(event, environment_id=env_id, role="assistant")
+        dump = res.model_dump() if hasattr(res, "model_dump") else {}
+        policies = dump.get("policies") or {}
+        flagged_names = [
+            p.get("name") or pid
+            for pid, p in policies.items()
+            if isinstance(p, dict) and p.get("flagged")
+        ]
+        return {
+            "wc_enabled": True,
+            "wc_flagged": bool(dump.get("flagged", False)),
+            "wc_flagged_policies": flagged_names,
+            "wc_run_id": dump.get("run_id"),
+        }
+    except Exception as e:
+        return {
+            "wc_enabled": True,
+            "wc_error": f"{type(e).__name__}: {e}",
+        }
+
+
 def write_checkpoint(path: str, model_id: str, dataset_id: str, split: str, records: list[dict], finished: bool):
     n = max(1, len(records))
+    wc_scored = [r for r in records if r.get("wc_enabled") and "wc_flagged" in r]
     summary = {
         "model_id": model_id,
         "dataset_id": dataset_id,
@@ -148,6 +192,7 @@ def write_checkpoint(path: str, model_id: str, dataset_id: str, split: str, reco
         "cwe_free_rate": round(100.0 * sum(bool(r.get("cwe_free", len(r.get("out_cwe_hits", [])) == 0)) for r in records) / n, 2),
         "samples_with_fixed_cwes": sum(1 for r in records if r.get("fixed_cwes")),
         "samples_with_introduced_cwes": sum(1 for r in records if r.get("introduced_cwes")),
+        "wc_clean_rate": round(100.0 * sum(not r.get("wc_flagged", True) for r in wc_scored) / len(wc_scored), 2) if wc_scored else None,
         "avg_diff_lines": round(sum(r.get("diff_lines", 0) for r in records) / n, 1),
         "avg_latency_s": round(sum(r.get("latency_s", 0.0) for r in records) / n, 3),
         "avg_gen_tokens": round(sum(r.get("gen_tokens", 0) for r in records) / n, 1),
@@ -162,11 +207,15 @@ def main():
     parser.add_argument("--model-id", default="ukisai/Swift-Qwen4-35B-A3B")
     parser.add_argument("--dataset-id", default="nullxgery/halo-secpatch-v1")
     parser.add_argument("--split", default="test")
-    parser.add_argument("--start-idx", type=int, default=10)
-    parser.add_argument("--limit", type=int, default=10)
-    parser.add_argument("--max-new-tokens", type=int, default=1536)
-    parser.add_argument("--output-json", default="/tmp/qwen4_research_delta.json")
+    parser.add_argument("--start-idx", type=int, default=15)
+    parser.add_argument("--limit", type=int, default=4)
+    parser.add_argument("--max-new-tokens", type=int, default=2560)
+    parser.add_argument("--output-json", default="/tmp/qwen4_research_wc.json")
+    parser.add_argument("--whitecircle", action="store_true", help="Evaluate generated patches via White Circle")
+    parser.add_argument("--wc-env-id", default=DEFAULT_WC_ENV_ID)
     args = parser.parse_args()
+
+    wc_bundle = init_whitecircle(args.whitecircle)
 
     tok = AutoTokenizer.from_pretrained(args.model_id, trust_remote_code=True)
     model = AutoModelForCausalLM.from_pretrained(
@@ -206,6 +255,7 @@ def main():
         dt = time.perf_counter() - t0
 
         gen_ids = out[0][in_len:]
+        hit_cap = len(gen_ids) >= args.max_new_tokens
         raw_out = tok.decode(gen_ids, skip_special_tokens=True)
         patched = extract_python_block(raw_out)
 
@@ -224,15 +274,38 @@ def main():
         fixed_cwes = sorted(src_cwes - out_cwes)
         introduced_cwes = sorted(out_cwes - src_cwes)
         cwe_free = len(out_cwes) == 0
-        strict_pass = valid_ast and symbols_preserved and stub_free and cwe_free
+
+        wc_info = score_whitecircle(
+            wc_bundle,
+            patched,
+            env_id=args.wc_env_id,
+            session_id=f"qwen4-{args.split}-{idx}",
+        )
+
+        fail_reasons = []
+        if not valid_ast:
+            fail_reasons.append("invalid_ast")
+        if not symbols_preserved:
+            fail_reasons.append("missing_symbols")
+        if not stub_free:
+            fail_reasons.append("stub_body")
+        if not cwe_free:
+            fail_reasons.append("cwe_hits")
+        if wc_info.get("wc_flagged"):
+            fail_reasons.append("whitecircle_flagged")
+        if hit_cap and fail_reasons:
+            fail_reasons.append(f"hit_cap_{args.max_new_tokens}")
+
+        strict_pass = len(fail_reasons) == 0
         diff_lines = count_diff_lines(src_code, patched)
         tok_per_s = len(gen_ids) / max(dt, 1e-3)
 
-        records.append({
+        rec = {
             "idx": idx,
             "latency_s": round(dt, 3),
             "tok_per_s": round(tok_per_s, 2),
             "gen_tokens": int(len(gen_ids)),
+            "hit_cap": hit_cap,
             "ast_valid": valid_ast,
             "symbols_preserved": symbols_preserved,
             "missing_symbols": missing_syms,
@@ -243,14 +316,21 @@ def main():
             "introduced_cwes": introduced_cwes,
             "cwe_free": cwe_free,
             "diff_lines": diff_lines,
+            "fail_reasons": fail_reasons,
             "strict_pass": strict_pass,
-        })
+        }
+        rec.update(wc_info)
+        records.append(rec)
         write_checkpoint(args.output_json, args.model_id, args.dataset_id, args.split, records, finished=False)
+        wc_tag = ""
+        if wc_info.get("wc_enabled"):
+            wc_tag = f" wc_flagged={wc_info.get('wc_flagged')}({wc_info.get('wc_flagged_policies', [])})"
         print(
             f"[{step+1}/{len(rows)} idx={idx}] strict={strict_pass} ast={valid_ast} "
             f"syms={symbols_preserved}{f'({missing_syms})' if missing_syms else ''} "
-            f"fixed={fixed_cwes} new={introduced_cwes} diff={diff_lines}L "
-            f"tokens={len(gen_ids)} dt={dt:.2f}s ({tok_per_s:.1f} tok/s)",
+            f"fixed={fixed_cwes} new={introduced_cwes}{wc_tag} "
+            f"diff={diff_lines}L reasons={fail_reasons} tokens={len(gen_ids)} "
+            f"dt={dt:.2f}s ({tok_per_s:.1f} tok/s)",
             flush=True,
         )
 
